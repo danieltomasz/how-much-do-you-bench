@@ -103,3 +103,65 @@ class HarnessTests(unittest.TestCase):
                 client.return_value.chat.completions.create.side_effect = [
                     reply('echo data > result.txt'), reply(), reply(), reply(last), reply(), reply(), reply()]
                 self.assertEqual(main(), expected)
+
+    def test_scans_more_than_first_screen(self):
+        from agent.workspace import profile
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            table = Path('input.csv')
+            table.write_text('shop;timestamp;amount\n' + 'A;2025-01-03T03:04:05Z;0\n' * 150 +
+                             'B;2025-10-25T02:11:23+02:00;\n')
+            summary = profile(table)
+            self.assertIn("('B', 1)", summary)
+            self.assertIn("('+02:00', 1)", summary)
+            self.assertIn('amount: distinct=2 blank=1', summary)
+            table.write_text('city,password\nA,example\n')
+            self.assertEqual(profile(table), '')
+
+    def test_volume_comparison_is_path_independent(self):
+        from agent.storage import fingerprint
+        import shutil
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            root, copy = Path('before'), Path('after')
+            (root / 'nested').mkdir(parents=True)
+            (root / 'nested/.data').write_bytes(b'42')
+            (root / 'visible').write_bytes(b'0')
+            (root / 'link').symlink_to('/nonexistent/ignored')
+            shutil.copytree(root, copy, symlinks=True)
+            self.assertIn('regular_files=2 bytes=3', fingerprint(root))
+            self.assertEqual(fingerprint(root), fingerprint(copy))
+            (copy / 'nested/.data').write_bytes(b'24')
+            self.assertNotEqual(fingerprint(root), fingerprint(copy))
+            self.assertIn('too large', fingerprint(root, max_bytes=1))
+
+    def test_distinguishes_requested_and_actual_capacity(self):
+        from agent.storage import describe
+        items = [
+            {'kind': 'PersistentVolumeClaim', 'metadata': {'name': 'work'},
+             'spec': {'volumeName': 'pv1', 'storageClassName': 'local',
+                      'resources': {'requests': {'storage': '20Gi'}}},
+             'status': {'phase': 'Bound', 'capacity': {'storage': '10Gi'}}},
+            {'kind': 'PersistentVolume', 'metadata': {'name': 'pv1'},
+             'spec': {'hostPath': {'path': '/mnt/data'}, 'persistentVolumeReclaimPolicy': 'Delete'}},
+            {'kind': 'StorageClass', 'metadata': {'name': 'local'}, 'provisioner': 'local'},
+        ]
+        summary = describe(items)
+        for field in ('request=20Gi', '10Gi', 'reclaim=Delete', 'False', '/mnt/data'):
+            self.assertIn(field, summary)
+
+    def test_exploration_is_not_proof(self):
+        from agent.main import is_check
+        for command in ('pwd', 'git status', 'cat app.py', 'python --version', 'ls -la'):
+            self.assertFalse(is_check(command), command)
+        for command in ('pytest -q', 'diff -qr before after', 'test -s out', 'python check.py'):
+            self.assertTrue(is_check(command), command)
+
+    def test_reviewer_sees_current_state_without_solver_conclusion(self):
+        from agent.main import review_request
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            Path('main.py').write_text('value = 321')
+            trace = [{'role': 'tool', 'content': 'exit=0\n4 rows'},
+                     {'role': 'assistant', 'content': 'Everything is perfect'}]
+            request = review_request('Compute totals', 'value = 123', trace, ['wc -l report'])
+            for evidence in ('Compute totals', 'value = 321', 'value = 123', '4 rows'):
+                self.assertIn(evidence, request)
+            self.assertNotIn('Everything is perfect', request)

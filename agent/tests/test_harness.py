@@ -36,6 +36,19 @@ class HarnessTests(unittest.TestCase):
             self.assertNotIn('GATEWAY_API_KEY', env)
             self.assertNotIn('VIRTUAL_ENV', env)
 
+    def test_detect_live_overrides(self):
+        from agent.cluster import changed_keys
+        declared = {'data': {'a': 'disk', 'b': 'stable', 'old': 'delete'}}
+        actual = {'data': {'a': 'live', 'b': 'stable', 'new': 'add'}}
+        self.assertEqual(changed_keys(declared, actual), ['data.a', 'data.new', 'data.old'])
+        self.assertEqual(changed_keys(actual, actual), [])
+
+    def test_multi_object_manifests(self):
+        from agent.cluster import objects
+        entries = [{'kind': 'ConfigMap'}, {'kind': 'Service'}]
+        for raw in ('\n'.join(map(json.dumps, entries)), json.dumps({'kind': 'List', 'items': entries})):
+            self.assertEqual(list(objects(raw)), entries)
+
     def test_commands(self):
         self.assertEqual(run('false | true'), 'exit=1\n')
         self.assertIn('exit=timeout', run('sleep 3', timeout=0.1))
@@ -62,3 +75,31 @@ class HarnessTests(unittest.TestCase):
                 record(messages)
             self.assertEqual(json.loads(path.read_text())['messages'], messages)
             self.assertEqual(len(messages[0]['content']), 4000)
+
+    def test_priority_and_shell_failure(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            for i in range(20):
+                Path(f'part{i:02}').mkdir()
+            Path('part19/entry.py').write_text('# read this first')
+            self.assertIn('read this first', snapshot('edit part19/entry.py'))
+        self.assertEqual(run('false; echo hidden'), 'exit=1\n')
+        self.assertNotIn('ledger movements', prompt('normalize exports', 'refunded'))
+
+    def test_review_requires_fresh_check(self):
+        from agent.main import main
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        from contextlib import redirect_stdout
+        from io import StringIO
+        def reply(cmd=None):
+            call = SimpleNamespace(function=SimpleNamespace(arguments=json.dumps({'command': cmd})), id='x')
+            msg = Mock(tool_calls=[call] if cmd else [], content='' if cmd else 'done')
+            msg.model_dump.return_value = {'role':'assistant', 'content':msg.content}
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason='stop')], usage=None)
+        for last, expected in [('pwd', 1), ('test -s result.txt', 0)]:
+            with tempfile.TemporaryDirectory() as folder, chdir(folder), patch('agent.main.OpenAI') as client, \
+                    patch.dict(os.environ, {'GATEWAY_URL':'local', 'GATEWAY_API_KEY':'dummy'}), \
+                    patch('sys.argv', ['agent','--instruction','Write result.txt and verify']), redirect_stdout(StringIO()):
+                client.return_value.chat.completions.create.side_effect = [
+                    reply('echo data > result.txt'), reply(), reply(), reply(last), reply(), reply(), reply()]
+                self.assertEqual(main(), expected)

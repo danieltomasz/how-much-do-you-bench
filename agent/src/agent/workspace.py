@@ -54,6 +54,50 @@ def run(command, timeout=90, limit=6000):
         return f'exit={status}\n{text}'
 
 
+def profile(path):
+    """Look beyond the first few rows, keeping the scan and output bounded."""
+    from collections import Counter
+    from itertools import islice
+    import csv
+    import io
+
+    try:
+        with path.open('rb') as handle:
+            raw = handle.read(1 << 20)
+        if len(raw) == 1 << 20:
+            raw = raw.rpartition(b'\n')[0]
+        text = raw.decode('utf-8-sig')
+        sep = max((',', '\t', ';', '|'), key=text.partition('\n')[0].count)
+        rows = csv.reader(io.StringIO(text), delimiter=sep)
+        header = next(rows, [])[:32]
+        if not header or any(re.search(r'password|token|secret|credential|api.?key', h, re.I) for h in header):
+            return ''
+        columns = [Counter() for _ in header]
+        n = irregular = 0
+        for row in islice(rows, 2000):
+            n += 1
+            irregular += len(row) != len(header) and len(header) < 32
+            for i, counter in enumerate(columns):
+                counter[row[i] if i < len(row) else ''] += 1
+        lines = [f'{path} sample: n={n}, delimiter={sep!r}, uneven rows={irregular}']
+        for field, counts in zip(header, columns):
+            if not counts:
+                continue
+            label = f'{field[:48]}: distinct={len(counts)} blank={counts[""]}'
+            if re.search(r'city|store|shop|zone|country|region|site|location|currency|type|source|status|category|vendor|channel|format|kind|unit', field, re.I):
+                label += ' most frequent=' + repr([(k[:40], v) for k, v in counts.most_common(6)])
+            elif re.search(r'date|timestamp|time|_at$', field, re.I):
+                offsets = Counter()
+                for value, number in counts.items():
+                    match = re.search(r'(Z|[+-]\d\d:?\d\d)$', value.strip())
+                    offsets[match[0] if match else 'unmarked'] += number
+                label += ' UTC offsets=' + repr(offsets.most_common(6))
+            lines.append(label)
+        return clip('\n'.join(lines), 950)
+    except (OSError, UnicodeError, csv.Error):
+        return ''
+
+
 def snapshot(instruction, budget=14000):
     files, paths = [], []
     def relevance(name):
@@ -77,7 +121,7 @@ def snapshot(instruction, budget=14000):
             if re.search(r'password|secret|credential|private.key|^id_rsa', name, re.I):
                 continue
             if p.suffix in SOURCE or name in ('Dockerfile', 'Makefile', 'README', 'requirements.txt'):
-                priority = 0 if name in instruction else 1
+                priority = 0 if name in instruction or p.suffix == '.md' or 'docs' in p.parts else 1
                 if name.startswith(('generate_', 'seed_')):
                     priority = 3
                 files.append((priority, p))
@@ -90,6 +134,20 @@ def snapshot(instruction, budget=14000):
         if db.is_file() and not db.is_symlink():
             import shlex
             parts.append(f'{db} schema\n' + run(f'duckdb -readonly {shlex.quote(str(db))} .schema', 6, 1800))
+    if re.search(r'pyspark|airflow|spark-submit|dagbag', instruction + ' '.join(paths), re.I):
+        versions = run("python -c 'from importlib.metadata import distributions; "
+                       "print([(d.name,d.version) for d in distributions() if d.name and "
+                       "d.name.lower() in (\"apache-airflow\",\"apache-airflow-core\",\"pyspark\")])'", 4, 400)
+        if versions.startswith('exit=0'):
+            parts.append('Installed package versions: ' + versions.split('\n', 1)[-1])
+    tables = [p for _, p in sorted(files) if p.suffix in ('.csv', '.tsv')]
+    for table in tables[:3]:
+        if budget < 1500:
+            break
+        summary = profile(table)
+        if summary:
+            parts.append(summary)
+            budget -= len(summary)
     for rank, path in sorted(files):
         if budget < 300:
             break
@@ -111,4 +169,8 @@ def snapshot(instruction, budget=14000):
         notes = inspect_configs(files, task_env())
         if notes:
             parts.append(notes)
+    from .storage import storage
+    volumes = storage(instruction, task_env())
+    if volumes:
+        parts.append(volumes)
     return '\n'.join(parts)

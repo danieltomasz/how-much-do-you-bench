@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -46,6 +47,14 @@ def context(messages):
     return result
 
 
+def is_check(command):
+    """Exclude pure exploration from the final verification step."""
+    return bool(re.search(
+        r'\b(assert|pytest|unittest|diff|cmp|test|validate|verify|build|plan|check|'
+        r'kubectl|curl|tofu|terraform|docker|duckdb|dbt|make|git|image|ssh|'
+        r'python[0-9.]*|bash|sh|awk|grep|jq|sha256sum|wc|sort|uniq|find)\b|\[ |\./', command))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--instruction', required=True)
@@ -65,17 +74,19 @@ def main():
     nudges = 0
     errors = 0
     reviewed = False
+    verified = False
+    retry_short = False
     for turn in range(args.max_turns):
         left = deadline - time.monotonic()
         if left < 6:
             break
         options = {}
-        if left > 100 and (turn < 2 or not last_ok or messages[-1]['role'] == 'user'):
+        if left > 85 and not retry_short and (turn < 4 or not last_ok or messages[-1]['role'] == 'user'):
             options['reasoning_effort'] = 'high'
         try:
             response = client.chat.completions.create(
                 model=args.model, messages=context(messages), tools=TOOLS, parallel_tool_calls=False,
-                temperature=0.15, max_tokens=4800 if errors else 6200, timeout=min(155, left), **options)
+                temperature=0.15, max_tokens=4800 if errors else 7500, timeout=min(155, max(5, left - 22)), **options)
         except (APIConnectionError, APIStatusError) as exc:
             errors += 1
             status = getattr(exc, 'status_code', None)
@@ -85,27 +96,35 @@ def main():
             time.sleep(2 ** errors)
             continue
         errors = 0
+        left = deadline - time.monotonic()
+        retry_short = response.choices[0].finish_reason == 'length'
+        if retry_short:
+            messages.append({'role': 'user', 'content': 'Response truncated. Nothing executed. Split the implementation into smaller bash calls now.'})
+            continue
         msg = response.choices[0].message
         print(f'turn={turn} remaining={int(deadline-time.monotonic())} usage={response.usage}', flush=True)
         messages.append(msg.model_dump(exclude_none=True, include={'role','content','tool_calls','reasoning_content'}))
         record(messages)
         if not msg.tool_calls:
-            if (not last_ok or not commands or not msg.content) and nudges < 2:
-                messages.append({'role': 'user', 'content': 'Use bash now to complete the changes and verify with a successful command.'})
+            if (not last_ok or not commands or not msg.content or (reviewed and not verified)) and nudges < 3:
+                messages.append({'role': 'user', 'content': 'A check is still missing or failed. Use bash to run the real task and assert concrete output values, invariants or live state. Reading files alone is insufficient.'})
                 nudges += 1
                 continue
             # A zero exit is insufficient when only one path was exercised.
-            if not reviewed and left > 105 and turn < args.max_turns - 3 and last_ok:
+            if not reviewed and left > 60 and turn < args.max_turns - 2 and last_ok:
                 reviewed = True
+                last_ok = False
                 messages.append({'role': 'user', 'content': (
-                    'Final independent check: compare each requirement with files and results. '
+                    'Final audit. Re-read the original task. Before finishing you MUST run a new bash check. '
+                    'Test a counterexample that distinguishes correct behavior from a plausible wrong solution. '
+                    'Compare computed outputs against independent expectations, including exact types and order. '
                     'Identify the most likely missed case (secondary entry point, implicit rule, '
                     'live state drift, boundary or alternate input). Use one focused bash assertion '
                     'or comparison to test it safely. Preserve working code unless evidence shows '
                     'a defect. Fix any issue, then finish immediately.')})
                 continue
             print(msg.content, flush=True)
-            return 0
+            return 0 if last_ok and verified else 1
         for call in msg.tool_calls:
             try:
                 cmd = json.loads(call.function.arguments)['command']
@@ -121,6 +140,7 @@ def main():
                     output = run(cmd, timeout=max(1, min(110, deadline - time.monotonic())))
                 commands.append(cmd)
             last_ok = output.startswith('exit=0\n')
+            verified = last_ok and bool(commands) and is_check(commands[-1])
             left = int(deadline - time.monotonic())
             if left < 95 or turn >= args.max_turns - 3:
                 output += f'\nTime low ({left}s). Apply final fixes and run required commands NOW.'
@@ -130,7 +150,7 @@ def main():
             messages.append({'role': 'tool', 'tool_call_id': call.id, 'content': output})
             record(messages)
     print('Agent budget exhausted', flush=True)
-    return 0
+    return 0 if verified else 1
 
 
 if __name__ == '__main__':

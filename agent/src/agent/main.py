@@ -55,6 +55,21 @@ def is_check(command):
         r'python[0-9.]*|bash|sh|awk|grep|jq|sha256sum|wc|sort|uniq|find)\b|\[ |\./', command))
 
 
+def audit_focus(instruction):
+    """Turn high-risk requirements into specific independent verification steps."""
+    checks = [
+        (r'kubectl|volume|kubernetes|pvc', 'Compare live objects with reapplied manifests, actual mounted data and capacity, not just requested size. Check persistence after restart.'),
+        (r'git history|git repo|commits|repository', 'Check every relevant ref and reachable object for residual sensitive data without printing values. Confirm history and working files still satisfy the task.'),
+        (r'build image|docker|container image', 'Measure final image against stated size budget and run as target user with real inputs. Audit final layers for unnecessary files.'),
+        (r'time zone|timezone|local day|midnight|utc|backfill|wall.clock', 'Compute expected counts for a boundary crossing midnight or DST from source timestamps independently; compare reruns.'),
+        (r'ledger|unit tests|test suite|write tests', 'Prove sensitivity with a temporary broken implementation or data mutation. Check a valid edge too. Preserve real source and run the actual test command.'),
+        (r'revenue|warehouse|dbt|\.sql', 'Compare totals AND per-key counts with an independently computed raw baseline. Probe duplicates, unmatched and late records, refunds, historical changes.'),
+        (r'polars|spark|performance|speed', 'Use the original function on a small adversarial fixture as an oracle. Compare schema, order, values, missing data and execution strategy.'),
+        (r'normalize|survey|formats', 'Re-read the exceptions in docs. Assert exact normalized records from each distinct input format including ambiguous blanks and zeros.'),
+    ]
+    return ' '.join(text for pat, text in checks if re.search(pat, instruction, re.I))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--instruction', required=True)
@@ -113,7 +128,7 @@ def main():
             # A zero exit is insufficient when only one path was exercised.
             if not reviewed and left > 60 and turn < args.max_turns - 2 and last_ok:
                 reviewed = True
-                last_ok = False
+                last_ok = verified = False
                 messages.append({'role': 'user', 'content': (
                     'Final audit. Re-read the original task. Before finishing you MUST run a new bash check. '
                     'Test a counterexample that distinguishes correct behavior from a plausible wrong solution. '
@@ -121,7 +136,7 @@ def main():
                     'Identify the most likely missed case (secondary entry point, implicit rule, '
                     'live state drift, boundary or alternate input). Use one focused bash assertion '
                     'or comparison to test it safely. Preserve working code unless evidence shows '
-                    'a defect. Fix any issue, then finish immediately.')})
+                    'a defect. Fix any issue, then finish immediately. ' + audit_focus(args.instruction))})
                 continue
             print(msg.content, flush=True)
             return 0 if last_ok and verified else 1

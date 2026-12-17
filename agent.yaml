@@ -33,13 +33,17 @@ agents:
               - platform-work when it is about where and how things run
               This holds for every language and tool. If the recipes use another
               one than the project, keep the idea and stay in the project's own.
-              Go through the recipes again before you stop.
+              If a task needs both, load both. If a recipe does not fit, trust
+              what you see in the project.
 
               Understand:
               - Read the files involved and the docs and descriptions beside them.
                 Every sentence there can be a rule. List all rules, including what
                 must stay the same.
               - Check all the data with a query, not by reading rows.
+              - Before you edit, decide how you will prove the result is right
+                without trusting your own code: work it out a second way from the
+                source, and include a case that shows the original problem.
 
               Change:
               - Edit only the part that has to change.
@@ -52,8 +56,10 @@ agents:
               Test:
               - Live data can hold changes that its source files do not have. Never
                 reload, reset or delete it as a test. Test on a copy in /tmp.
-              - Run the final command twice. Compare with before: counts, totals,
-                types, keys, order.
+              - Do the proof you planned. A command that succeeds proves nothing.
+              - Run the final command twice, on a copy if it changes live data.
+              - What had to stay the same: compare with before, such as counts,
+                types, keys, order. What was wrong before must now differ.
 
               Before you stop, go through your list of rules and fix what is missing.
               Print only the output you need.

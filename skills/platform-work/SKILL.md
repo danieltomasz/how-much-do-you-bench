@@ -23,12 +23,6 @@ If a file contains `\"` where a plain `"` belongs, you escaped it by mistake. Fi
   groups on both sides, outgoing rules, subnets, routes.
 - Change only what is asked. What is private stays private.
 
-## Any other tool
-
-- Read its `--help` and the config that is there before you change anything.
-- Ask the running system for its state. Files can be out of date.
-- Use its dry run, plan or validate command first, if it has one.
-
 ## Kubernetes
 
 - The cluster is the truth. The files may miss things. List every kind:
@@ -55,3 +49,9 @@ If a file contains `\"` where a plain `"` belongs, you escaped it by mistake. Fi
 - Quote variables. Handle no matches, spaces in names and a second run.
 - `find -mtime +7` means 8 days or more. Use `-maxdepth 1` to stay in one folder.
 - Test on a copy, or with the script that rebuilds the starting state.
+
+## Any other tool
+
+- Read its `--help` and the config that is there before you change anything.
+- Ask the running system for its state. Files can be out of date.
+- Use its dry run, plan or validate command first, if it has one.

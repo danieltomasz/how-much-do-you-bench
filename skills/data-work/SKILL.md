@@ -22,15 +22,16 @@ duckdb f.duckdb "SELECT regexp_replace(regexp_replace(col,'[0-9]','9','g'),'[A-Z
 
 ## Usual causes of wrong numbers
 
-- A join multiplies rows. Count rows before and after each join. Reduce the
-  "many" side to one row per key first.
+- A join multiplies rows. Know what one row means in each table, and count rows
+  before and after each join. Many rows per key can be right, such as order
+  lines. Sum them, or pick one, only when the rules say so.
 - `NOT IN` with a NULL in the list returns nothing. Use `NOT EXISTS`.
 - A filter in `WHERE` on the right side of a `LEFT JOIN` drops rows. Put it in `ON`.
 - Latest row per key: `row_number() OVER (PARTITION BY key ORDER BY changed_at DESC, tie_breaker)`.
 - Value valid on a date: `start <= d AND d < next_start`. Check dates before the
   first start, and two starts on one day.
 - Time zones: find the zone of the source and the zone of the report. Convert
-  with a named zone, such as `Europe/Brussels`. A fixed offset is wrong half the year.
+  with the named zone of each place (`Area/City`). A fixed offset is wrong half the year.
 - Incremental loads miss late rows and ties. Merge on a unique key.
 - The code uses today's date where it should use its parameter.
 
@@ -44,7 +45,9 @@ duckdb f.duckdb "SELECT regexp_replace(regexp_replace(col,'[0-9]','9','g'),'[A-Z
 4. A second run must change nothing: check the state before you act.
 5. Compare in both directions. Both counts must be 0:
    ```bash
-   duckdb f.duckdb "ATTACH '/tmp/before.duckdb' AS b (READ_ONLY); SELECT count(*) FROM (SELECT id, name FROM b.t EXCEPT ALL SELECT id, name FROM t)"
+   duckdb f.duckdb "ATTACH '/tmp/before.duckdb' AS b (READ_ONLY);
+     SELECT count(*) AS lost  FROM (SELECT id, name FROM b.t EXCEPT ALL SELECT id, name FROM t);
+     SELECT count(*) AS added FROM (SELECT id, name FROM t EXCEPT ALL SELECT id, name FROM b.t)"
    ```
 
 ## Write files
@@ -60,12 +63,17 @@ with tmp.open("w", newline="") as fh:
 os.replace(tmp, path)
 ```
 
+## Slow jobs
+
+Measure first and find what takes the time. Read only the files, partitions and
+columns you need. Then check that the output is still exactly the same.
+
 ## dbt
 
 - Turn every sentence of every description into a test, for columns and for
   whole models: one row per key, never empty, allowed values, ranges, parent
   exists, nothing missing (no gap in days, months or numbers).
-- `unique` and `relationships` ignore NULL. Add `not_null`.
+- `unique` and `relationships` ignore NULL. Add `not_null` where a value must be there.
 - What generic tests cannot say goes in `tests/<name>.sql`, a query that
   returns the bad rows.
 - Break each rule on a copy of the project in /tmp and see `dbt build` fail.

@@ -200,6 +200,66 @@ view:
     @[ -d jobs ] || { echo "no runs yet; start one with: just eval"; exit 1; }
     harbor view jobs
 
+# Your agent from agent.yaml on any folder, in the task container, unscored.
+# The folder is mounted read-write at /app, so edits land in your files; nothing
+# else on the machine is visible to it. For pass or fail, use `just eval`.
+#
+#     just gemma                          chat, in the current folder
+#     just gemma ~/code/shop              chat, in another folder
+#     just gemma . "why do tests fail?"   one prompt, then exit
+#
+# Talk to your agent in a container, on any folder.
+gemma dir="." prompt="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -n "${GATEWAY_API_KEY:-}" ] || { echo "set GATEWAY_API_KEY to your team key (see the kickoff message)"; exit 1; }
+    DIR=$(cd {{quote(invocation_directory())}} && cd {{quote(dir)}} && pwd)
+    PROMPT={{quote(prompt)}}
+    docker image inspect hmdyb-task-base:1 >/dev/null 2>&1 || just base
+    # Colima shares only your home folder. Anything else mounts as a different,
+    # empty folder, without an error, and the agent's edits are lost.
+    MARK=$(mktemp "$DIR/.gemma.XXXXXX")
+    SEEN=0; docker run --rm -v "$DIR:/app" hmdyb-task-base:1 test -e "/app/${MARK##*/}" || SEEN=$?
+    rm -f "$MARK"
+    [ "$SEEN" = 0 ] || { echo "Docker cannot see $DIR; use a folder under $HOME"; exit 1; }
+    export GATEWAY_URL="${GATEWAY_URL:-{{gateway_url}}}"
+    # What Harbor's opencode-v2 adapter does with agent.yaml, minus the scoring.
+    OPENCODE_CONFIG_CONTENT=$(uv run -q --no-project --python 3.12 --with pyyaml python - <<'PY'
+    import json, sys, yaml
+    a = yaml.safe_load(open("agent.yaml"))["agents"][0]
+    if a["name"] != "opencode-v2":
+        sys.exit("just gemma runs opencode-v2 only; agent.yaml has %s on top" % a["name"])
+    kwargs = a["kwargs"]
+    c = dict(kwargs["opencode_config"], model=a["model_name"])
+    if kwargs.get("disable_web_search"):
+        c["policies"] = c.get("policies", []) + [
+            dict(action="tool.use", resource=t + ":*", effect="deny") for t in ("websearch", "webfetch")]
+    servers = a.get("mcp_servers") or []
+    if servers:
+        c["mcp"] = dict(servers=dict(
+            (s["name"], dict(type="remote", url=s["url"], oauth=False) if s.get("url")
+             else dict(type="local", command=[s["command"], *s.get("args", [])])) for s in servers))
+    print(json.dumps(c))
+    PY
+    )
+    export OPENCODE_CONFIG_CONTENT
+    # -e NAME without a value copies it from here, which keeps the key out of argv.
+    ARGS=(--rm -i -v "$DIR:/app" -w /app
+      -e GATEWAY_URL -e GATEWAY_API_KEY -e OPENCODE_CONFIG_CONTENT
+      -e OPENCODE_DISABLE_PROJECT_CONFIG=1
+      # Your files are not root's, and git refuses a repo owned by someone else.
+      -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/app)
+    while IFS= read -r SKILL; do
+      [ -z "$SKILL" ] || ARGS+=(-v "$(cd "$SKILL" && pwd):/root/.config/opencode/skills/$(basename "$SKILL"):ro")
+    done < <(uv run -q --no-project --python 3.12 --with pyyaml python -c \
+      'import yaml; print("\n".join(yaml.safe_load(open("agent.yaml"))["agents"][0].get("skills") or []))')
+    OPENCODE=/root/.harbor/agents/opencode-v2/node_modules/.bin/opencode
+    if [ -n "$PROMPT" ]; then
+      docker run "${ARGS[@]}" hmdyb-task-base:1 "$OPENCODE" run --standalone --auto --thinking "$PROMPT" </dev/null
+    else
+      docker run -t "${ARGS[@]}" hmdyb-task-base:1 "$OPENCODE" --standalone --auto
+    fi
+
 # Every task image starts FROM this one, so it carries the coding harnesses and
 # gets built once instead of per task. Docker skips the work when the layers are
 # already there, so calling this before every run costs nothing after the first.

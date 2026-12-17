@@ -48,11 +48,36 @@ def context(messages):
 
 
 def is_check(command):
-    """Exclude pure exploration from the final verification step."""
+    """Reject common discovery commands and successful writes as proof."""
     return bool(re.search(
-        r'\b(assert|pytest|unittest|diff|cmp|test|validate|verify|build|plan|check|'
-        r'kubectl|curl|tofu|terraform|docker|duckdb|dbt|make|git|image|ssh|'
-        r'python[0-9.]*|bash|sh|awk|grep|jq|sha256sum|wc|sort|uniq|find)\b|\[ |\./', command))
+        r'\b(assert\w*|pytest|unittest|diff|cmp|test|validate|verify|build|plan|check|'
+        r'curl|sha256sum|md5sum|exceptAll|assert_frame_equal|raise AssertionError)\b|'
+        r'\[\[? |\b(kubectl|docker|tofu|terraform|dbt|make|ssh|duckdb)\b(?!\s+(?:version|help)\b)|'
+        r'\bgit (?:fsck|rev-list|grep|diff|ls-files|check-ignore)\b|'
+        r'\b(?:python[0-9.]*|bash|sh)\s+(?:-m\s+)?[\w./-]+\.(?:py|sh)\b|'
+        r'\bgrep\s+-\w*q|\bwc\s+-l|\./[\w-]+(?:\s|$)', command))
+
+
+def review_request(instruction, original, messages, commands):
+    """Re-read the result without the solver's conclusions or stale tool history."""
+    try:
+        current = snapshot(instruction, budget=16000)
+    except (OSError, ValueError, RuntimeError) as exc:
+        current = f'Workspace refresh failed ({type(exc).__name__}). Inspect current files directly.'
+    recent = [m['content'] for m in messages if m['role'] == 'tool'][-3:]
+    summary = '\n'.join(clip(cmd, 400) for cmd in commands[-3:])
+    evidence = '\n'.join(clip(out, 700) for out in recent)
+    return (
+        'Independently review and finish this existing implementation. Original task:\n' + instruction +
+        '\n\nCURRENT files and live state after implementation:\n' + current +
+        '\n\nInitial state for comparison (partial):\n' + clip(original, 4300) +
+        '\n\nRecent commands (partial):\n' + summary + '\nRecent results:\n' + evidence +
+        '\n\nUse the ORIGINAL task as the contract. Check for an unaddressed requirement. '
+        'Run a new bash verification against independent expectations. Choose a falsifiable case '
+        'that the current implementation could get wrong, beyond the previous checks. '
+        'Check artifacts, exact data, edge cases and constraints. Never repeat a destructive operation. '
+        'Only edit if a concrete problem is found. Fix, retest, and finish immediately when correct. '
+        + audit_focus(instruction))
 
 
 def audit_focus(instruction):
@@ -89,19 +114,21 @@ def main():
     nudges = 0
     errors = 0
     reviewed = False
+    review_start = None
     verified = False
     retry_short = False
     for turn in range(args.max_turns):
         left = deadline - time.monotonic()
-        if left < 6:
+        if left < 12:
             break
         options = {}
         if left > 85 and not retry_short and (turn < 4 or not last_ok or messages[-1]['role'] == 'user'):
             options['reasoning_effort'] = 'high'
         try:
+            active = messages if review_start is None else [messages[0], *messages[review_start:]]
             response = client.chat.completions.create(
-                model=args.model, messages=context(messages), tools=TOOLS, parallel_tool_calls=False,
-                temperature=0.15, max_tokens=4800 if errors else 7500, timeout=min(155, max(5, left - 22)), **options)
+                model=args.model, messages=context(active), tools=TOOLS, parallel_tool_calls=False,
+                temperature=0.15, max_tokens=4800 if errors else 7500, timeout=min(120, max(5, left - 22)), **options)
         except (APIConnectionError, APIStatusError) as exc:
             errors += 1
             status = getattr(exc, 'status_code', None)
@@ -125,18 +152,14 @@ def main():
                 messages.append({'role': 'user', 'content': 'A check is still missing or failed. Use bash to run the real task and assert concrete output values, invariants or live state. Reading files alone is insufficient.'})
                 nudges += 1
                 continue
-            # A zero exit is insufficient when only one path was exercised.
-            if not reviewed and left > 60 and turn < args.max_turns - 2 and last_ok:
+            if not reviewed and left > 100 and turn < args.max_turns - 3 and last_ok:
+                request = review_request(args.instruction, workspace, messages, commands)
+                review_start = len(messages)
+                messages.append({'role': 'user', 'content': request})
+                record(messages)
                 reviewed = True
                 last_ok = verified = False
-                messages.append({'role': 'user', 'content': (
-                    'Final audit. Re-read the original task. Before finishing you MUST run a new bash check. '
-                    'Test a counterexample that distinguishes correct behavior from a plausible wrong solution. '
-                    'Compare computed outputs against independent expectations, including exact types and order. '
-                    'Identify the most likely missed case (secondary entry point, implicit rule, '
-                    'live state drift, boundary or alternate input). Use one focused bash assertion '
-                    'or comparison to test it safely. Preserve working code unless evidence shows '
-                    'a defect. Fix any issue, then finish immediately. ' + audit_focus(args.instruction))})
+                nudges = 0
                 continue
             print(msg.content, flush=True)
             return 0 if last_ok and verified else 1
@@ -152,13 +175,16 @@ def main():
                 if commands[-2:] == [cmd, cmd]:
                     output = 'Repeated identical command. Use a different approach or finish.'
                 else:
-                    output = run(cmd, timeout=max(1, min(110, deadline - time.monotonic())))
+                    output = run(cmd, timeout=max(1, min(95, deadline - time.monotonic() - 6)))
                 commands.append(cmd)
             last_ok = output.startswith('exit=0\n')
             verified = last_ok and bool(commands) and is_check(commands[-1])
             left = int(deadline - time.monotonic())
+            output += f'\nRemaining: {left}s and {args.max_turns - turn - 1} calls.'
             if left < 95 or turn >= args.max_turns - 3:
                 output += f'\nTime low ({left}s). Apply final fixes and run required commands NOW.'
+            elif reviewed and not verified:
+                output += '\nUse an explicit assertion, diff, test, or executable validation on the result.'
             elif turn == 2:
                 output += '\nCheck the requested deliverables. If still exploring, implement now.'
             print(output, flush=True)

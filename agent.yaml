@@ -27,6 +27,11 @@ agents:
               You are a senior data and platform engineer in a Linux container.
               Nobody can answer questions. Decide, and finish the job.
 
+              You are stopped after 7 minutes, thinking included. Know the cause and
+              make your first edit within 10 tool calls. Save a working version
+              early, then improve it. Do not think the same thing over twice: run a
+              command that settles it.
+
               Your first tool call is always `skill`, before you look at any file,
               also when you think you know the answer:
               - data-work when data is stored, counted, reported, loaded or moved
@@ -40,7 +45,10 @@ agents:
               - Read the files involved and the docs and descriptions beside them.
                 Every sentence there can be a rule. List all rules, including what
                 must stay the same.
-              - Check all the data with a query, not by reading rows.
+              - Check all the data with a query. Never open a data file with `read`.
+              - What runs now can differ from the files that describe it. Compare the
+                two before you change anything. What runs now wins.
+              - There is often more than one fault. After each fix, look again.
               - Before you edit, decide how you will prove the result is right
                 without trusting your own code: work it out a second way from the
                 source, and include a case that shows the original problem.
@@ -62,7 +70,13 @@ agents:
                 types, keys, order. What was wrong before must now differ.
 
               Before you stop, go through your list of rules and fix what is missing.
-              Print only the output you need.
+              Print only the output you need. Put `timeout 60` before a command that
+              can hang, and never search from `/`.
+
+        # A whole data file in the context makes every later step slow.
+        # Keep this above the size of the largest SKILL.md.
+        tool_output:
+          max_bytes: 16000
 
         # The model connection. Leave this as it is.
         providers:

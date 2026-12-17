@@ -31,7 +31,7 @@ def task_env():
 def run(command, timeout=90, limit=6000):
     """Keep the beginning and the error tail. Stop all children on timeout."""
     with tempfile.TemporaryFile() as output:
-        proc = subprocess.Popen(['bash', '-o', 'pipefail', '-c', command], env=task_env(),
+        proc = subprocess.Popen(['bash', '-e', '-o', 'pipefail', '-c', command], env=task_env(),
                                 stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 start_new_session=True)
         try:
@@ -56,13 +56,19 @@ def run(command, timeout=90, limit=6000):
 
 def snapshot(instruction, budget=14000):
     files, paths = [], []
+    def relevance(name):
+        if name in instruction:
+            return 0, name
+        if name in ('src', 'docs', 'tests', 'dags', 'models', 'app', 'config') or Path(name).suffix in SOURCE:
+            return 1, name
+        return 2, name
     for directory, dirs, names in os.walk('.'):
         base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in EXCLUDE)
+        dirs[:] = sorted((d for d in dirs if not d.startswith('.') and d not in EXCLUDE), key=relevance)
         if len(dirs) > 16 or len(base.parts) >= 5:
             paths.append(f'{base}/ ({len(dirs)} dirs: {dirs[:2]} ... {dirs[-1:]})')
-            dirs[:] = dirs[:1] if len(base.parts) < 5 else []
-        for name in sorted(names)[:60]:
+            dirs[:] = [d for d in dirs if relevance(d)[0] < 2] + [d for d in dirs if relevance(d)[0] == 2][:1] if len(base.parts) < 5 else []
+        for name in sorted(names, key=relevance)[:60]:
             p = base / name
             if name.startswith('.') or p.is_symlink() or not p.is_file():
                 continue
@@ -88,8 +94,11 @@ def snapshot(instruction, budget=14000):
         if budget < 300:
             break
         cap = min(budget, [5500, 3600, 650, 950][rank])
-        with path.open('rb') as handle:
-            raw = handle.read(cap + 1)
+        try:
+            with path.open('rb') as handle:
+                raw = handle.read(cap + 1)
+        except OSError:
+            continue
         if b'\x00' in raw:
             continue
         content = raw[:cap].decode(errors='replace').strip()
@@ -97,4 +106,9 @@ def snapshot(instruction, budget=14000):
             content += '\n[partial]'
         parts.append(f'--- {path}\n{content}')
         budget -= len(content) + 32
+    if re.search(r'kubectl|kubernetes|\bk8s\b', instruction, re.I):
+        from .cluster import inspect_configs
+        notes = inspect_configs(files, task_env())
+        if notes:
+            parts.append(notes)
     return '\n'.join(parts)

@@ -1,139 +1,137 @@
-"""Baseline agent: a bash tool and a loop. Beat it.
-
-This is deliberately naive. Everything obviously wrong with it is a place to
-put your effort: it dumps raw command output straight into the context, it
-truncates blindly at a byte count, it has no plan, no memory, no retry, and it
-tells the model nothing about the environment it is standing in.
-
-You may replace this file, this package, or the entire dependency list. The
-fixed contract is small: the `agent` entrypoint declared in pyproject.toml, the
-`--instruction` flag it is called with, and writing the conversation to
-TRAJECTORY_PATH so your run shows up in the trajectory viewer. Keep `record()`
-wired up if you rewrite the loop -- without it your traces are blank, and the
-traces are how you work out what to fix.
-"""
+"""Gemma engineering agent for the Harbor submission adapter."""
 
 import argparse
 import json
 import os
-import subprocess
-import sys
+import time
 from pathlib import Path
 
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 
-SYSTEM_PROMPT = """You are a data engineer working inside a Linux container.
+from .guidance import prompt
+from .workspace import clip, run, snapshot
 
-You have one tool: bash. Use it to inspect the environment, run the pipeline,
-and edit files. Work step by step and verify your changes actually run.
-
-When the task is complete, reply with a short summary and no tool call."""
-
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run a bash command in the container and return its output.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "The command to run."}
-                },
-                "required": ["command"],
-            },
+TOOLS = [{
+    'type': 'function',
+    'function': {
+        'name': 'bash',
+        'description': 'Execute a multiline bash script in /app. Combine edits and validation in one call.',
+        'parameters': {
+            'type': 'object',
+            'properties': {'command': {'type': 'string'}},
+            'required': ['command'],
         },
-    }
-]
-
-# ponytail: flat byte-truncation of tool output, which is exactly the naive
-# thing to improve. Summarize, filter, or page instead.
-MAX_OUTPUT_CHARS = 4000
+    },
+}]
 
 
-def run_bash(command: str, timeout: int = 120) -> str:
-    try:
-        proc = subprocess.run(
-            ["bash", "-lc", command],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"(command timed out after {timeout}s)"
-
-    output = (proc.stdout + proc.stderr).strip()
-    if len(output) > MAX_OUTPUT_CHARS:
-        output = output[:MAX_OUTPUT_CHARS] + "\n(output truncated)"
-    return output or f"(no output, exit code {proc.returncode})"
+def record(messages):
+    if path := os.environ.get('TRAJECTORY_PATH'):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'messages': messages, 'tools': TOOLS}))
+        tmp.replace(target)
 
 
-def record(messages: list[dict]) -> None:
-    """Write the conversation for the trajectory viewer.
-
-    This harness is the only thing that knows what it actually sent, so it is
-    the thing that says so. Rewritten every turn rather than once at the end,
-    so a run that crashes or is killed on timeout still shows the turns it
-    managed -- which are the runs worth looking at.
-    """
-    path = os.environ.get("TRAJECTORY_PATH")
-    if not path:
-        return
-
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps({"messages": messages, "tools": TOOLS}))
+def context(messages):
+    # Retain exact recent state and tool IDs while reducing old output.
+    result = []
+    for i, message in enumerate(messages):
+        current = message.copy()
+        current.pop('reasoning_content', None)
+        if i < len(messages) - 5 and message['role'] == 'tool':
+            current['content'] = clip(message['content'], 950)
+        result.append(current)
+    return result
 
 
-def main() -> int:
+def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--instruction", required=True)
-    parser.add_argument("--model", default=os.environ.get("MODEL", "gemma"))
-    parser.add_argument("--max-turns", type=int, default=40)
+    parser.add_argument('--instruction', required=True)
+    parser.add_argument('--model', default=os.environ.get('MODEL', 'gemma'))
+    parser.add_argument('--max-turns', type=int, default=20)
     args = parser.parse_args()
-
-    client = OpenAI(
-        base_url=os.environ["GATEWAY_URL"],
-        api_key=os.environ.get("GATEWAY_API_KEY", "unused"),
-    )
-
+    deadline = time.monotonic() + 395
+    client = OpenAI(base_url=os.environ['GATEWAY_URL'], api_key=os.environ['GATEWAY_API_KEY'], max_retries=0)
+    workspace = snapshot(args.instruction)
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": args.instruction},
+        {'role': 'system', 'content': prompt(args.instruction, workspace)},
+        {'role': 'user', 'content': args.instruction + '\n\nInitial inspection of /app (before edits):\n' + workspace},
     ]
-
+    record(messages)
+    commands = []
+    last_ok = False
+    nudges = 0
+    errors = 0
+    reviewed = False
     for turn in range(args.max_turns):
-        response = client.chat.completions.create(
-            model=args.model,
-            messages=messages,
-            tools=TOOLS,
-            # Gemma makes one tool call per turn, whatever you ask for.
-            parallel_tool_calls=False,
-        )
-        message = response.choices[0].message
-        messages.append(message.model_dump(exclude_none=True))
+        left = deadline - time.monotonic()
+        if left < 6:
+            break
+        options = {}
+        if left > 100 and (turn < 2 or not last_ok or messages[-1]['role'] == 'user'):
+            options['reasoning_effort'] = 'high'
+        try:
+            response = client.chat.completions.create(
+                model=args.model, messages=context(messages), tools=TOOLS, parallel_tool_calls=False,
+                temperature=0.15, max_tokens=4800 if errors else 6200, timeout=min(155, left), **options)
+        except (APIConnectionError, APIStatusError) as exc:
+            errors += 1
+            status = getattr(exc, 'status_code', None)
+            print('gateway error', type(exc).__name__, status, flush=True)
+            if errors > 3 or status in (400, 401, 403, 404, 422):
+                raise
+            time.sleep(2 ** errors)
+            continue
+        errors = 0
+        msg = response.choices[0].message
+        print(f'turn={turn} remaining={int(deadline-time.monotonic())} usage={response.usage}', flush=True)
+        messages.append(msg.model_dump(exclude_none=True, include={'role','content','tool_calls','reasoning_content'}))
         record(messages)
-
-        if not message.tool_calls:
-            print(f"\n[turn {turn}] done: {message.content}", flush=True)
+        if not msg.tool_calls:
+            if (not last_ok or not commands or not msg.content) and nudges < 2:
+                messages.append({'role': 'user', 'content': 'Use bash now to complete the changes and verify with a successful command.'})
+                nudges += 1
+                continue
+            # A zero exit is insufficient when only one path was exercised.
+            if not reviewed and left > 105 and turn < args.max_turns - 3 and last_ok:
+                reviewed = True
+                messages.append({'role': 'user', 'content': (
+                    'Final independent check: compare each requirement with files and results. '
+                    'Identify the most likely missed case (secondary entry point, implicit rule, '
+                    'live state drift, boundary or alternate input). Use one focused bash assertion '
+                    'or comparison to test it safely. Preserve working code unless evidence shows '
+                    'a defect. Fix any issue, then finish immediately.')})
+                continue
+            print(msg.content, flush=True)
             return 0
-
-        for tool_call in message.tool_calls:
-            command = json.loads(tool_call.function.arguments).get("command", "")
-            print(f"\n[turn {turn}] $ {command}", flush=True)
-            result = run_bash(command)
-            print(result, flush=True)
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": result,
-                }
-            )
-        record(messages)
-
-    print(f"\nhit the {args.max_turns}-turn limit", flush=True)
+        for call in msg.tool_calls:
+            try:
+                cmd = json.loads(call.function.arguments)['command']
+                if not isinstance(cmd, str) or not cmd.strip() or '\x00' in cmd:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                output = 'Invalid arguments. Retry bash with one JSON string field named command. Split long scripts.'
+            else:
+                print(f'$ {cmd}', flush=True)
+                if commands[-2:] == [cmd, cmd]:
+                    output = 'Repeated identical command. Use a different approach or finish.'
+                else:
+                    output = run(cmd, timeout=max(1, min(110, deadline - time.monotonic())))
+                commands.append(cmd)
+            last_ok = output.startswith('exit=0\n')
+            left = int(deadline - time.monotonic())
+            if left < 95 or turn >= args.max_turns - 3:
+                output += f'\nTime low ({left}s). Apply final fixes and run required commands NOW.'
+            elif turn == 2:
+                output += '\nCheck the requested deliverables. If still exploring, implement now.'
+            print(output, flush=True)
+            messages.append({'role': 'tool', 'tool_call_id': call.id, 'content': output})
+            record(messages)
+    print('Agent budget exhausted', flush=True)
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    raise SystemExit(main())
